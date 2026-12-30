@@ -31,7 +31,10 @@ Dependencies:
 
 from dataclasses import dataclass
 from pathlib import Path
+import copy
+import csv
 import os
+import re
 import shutil
 import yaml
 import pandas as pd
@@ -308,9 +311,9 @@ class Trajectory:
             cdr_lengths=self.cdr_lengths,
             target_hotspots=self.target_hotspots,
         )
-        new_trajectory.trajectory_metrics = self.trajectory_metrics
-        new_trajectory.filtering_metrics = self.filtering_metrics
-        new_trajectory.other_metrics = self.other_metrics
+        new_trajectory.trajectory_metrics = copy.deepcopy(self.trajectory_metrics)
+        new_trajectory.filtering_metrics = copy.deepcopy(self.filtering_metrics)
+        new_trajectory.other_metrics = copy.deepcopy(self.other_metrics)
         new_trajectory.save_location = self.save_location
         new_trajectory.final_struct = self.final_struct
         return new_trajectory
@@ -377,11 +380,12 @@ class IO:
             f"{self.layout.redesign_candidates}/structures",
             f"{self.layout.accepted}/structures",
         ]
+        seed_re = re.compile(rf"(?:^|_)s{re.escape(str(seed))}(?:_abmpnn_\d+)?\.pdb$")
         for dir in possible_dirs:
             if not os.path.exists(dir):
                 continue
             for fname in os.listdir(dir):
-                if f"{seed}" in fname:
+                if seed_re.search(fname) and os.path.isfile(os.path.join(dir, fname)):
                     return True
         return False
 
@@ -492,6 +496,29 @@ class IO:
 
             failure_df.to_csv(self.layout.failure_csv, index=False)
 
+    @staticmethod
+    def _append_row_preserving_columns(csv_path: Path, trajectory_df: pd.DataFrame) -> None:
+        with FileLock(f"{csv_path}.lock"):
+            existing_cols = []
+            if csv_path.exists() and csv_path.stat().st_size > 0:
+                with open(csv_path, "r", newline="") as f:
+                    existing_cols = next(csv.reader(f), [])
+            if not existing_cols:
+                trajectory_df.to_csv(csv_path, mode="w", header=True, index=False)
+                return
+            new_cols = [c for c in trajectory_df.columns if c not in existing_cols]
+            if not new_cols:
+                trajectory_df.reindex(columns=existing_cols).to_csv(csv_path, mode="a", header=False, index=False)
+                return
+            updated_df = pd.concat([pd.read_csv(csv_path), trajectory_df], ignore_index=True, sort=False)[existing_cols + new_cols]
+            tmp = csv_path.with_name(f".{csv_path.name}.{os.getpid()}.tmp")
+            try:
+                updated_df.to_csv(tmp, index=False)
+                os.replace(tmp, csv_path)
+            except Exception:
+                tmp.unlink(missing_ok=True)
+                raise
+
     def save_trajectory(self, trajectory: Trajectory) -> int:
         """Save trajectory data and structure with thread-safe operations.
         
@@ -545,43 +572,12 @@ class IO:
         print(f"Saving trajectory structure to {structure_path}")
         print(f"Saving trajectory data to {csv_path}")
 
-        # Save structure to appropriate directory (structure files are not locked, assumed unique per design)
-        shutil.copy(trajectory.final_struct, structure_path)
+        if not trajectory.final_struct or not os.path.exists(trajectory.final_struct):
+            raise FileNotFoundError(f"Final structure not found at {trajectory.final_struct!r}")
+        if not (os.path.exists(structure_path) and os.path.samefile(trajectory.final_struct, structure_path)):
+            shutil.copy(trajectory.final_struct, structure_path)
 
-        # Save trajectory data to the appropriate CSV with a lock
-        csv_lock_path = f"{str(csv_path)}.lock"
-        with FileLock(csv_lock_path):
-            write_header = not os.path.exists(csv_path) or csv_path.stat().st_size == 0
-            trajectory_df.to_csv(csv_path, mode="a", header=write_header, index=False)
-
-        # Save/update the common all_trajectories.csv with a lock
-        all_csv_lock_path = f"{str(self.layout.all_csv)}.lock"
-        with FileLock(all_csv_lock_path):
-            first_entry = (
-                not os.path.exists(self.layout.all_csv)
-                or self.layout.all_csv.stat().st_size == 0
-            )
-            if first_entry:
-                # If first entry, just write the current row
-                trajectory_df.to_csv(
-                    self.layout.all_csv, mode="w", header=True, index=False
-                )
-            else:
-                # Only keep columns common to both the new row and the existing file
-                existing_df = pd.read_csv(self.layout.all_csv)
-                common_columns = [c for c in trajectory_df.columns if c in existing_df.columns]
-                if not common_columns:
-                    # If no common columns, just append all columns of the new row
-                    updated_all_trajectories_df = pd.concat(
-                        [existing_df, trajectory_df], ignore_index=True, sort=False
-                    )
-                else:
-                    # Only keep common columns for both
-                    trajectory_df_common = trajectory_df[list(common_columns)]
-                    existing_df_common = existing_df[list(common_columns)]
-                    updated_all_trajectories_df = pd.concat(
-                        [existing_df_common, trajectory_df_common], ignore_index=True
-                    )
-                updated_all_trajectories_df.to_csv(self.layout.all_csv, index=False)
+        self._append_row_preserving_columns(csv_path, trajectory_df)
+        self._append_row_preserving_columns(self.layout.all_csv, trajectory_df)
 
         return 0
