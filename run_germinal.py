@@ -9,14 +9,10 @@ import os
 import time
 from omegaconf import DictConfig
 import hydra
-import pyrosetta as pr
 import numpy as np
 
-from colabdesign.af.prep import offload_ablm_to_cpu
-from germinal.design.design import germinal_design
-from germinal.filters import filter_utils, protenix, redesign
 from germinal.filters.pyrosetta_pool import PyRosettaWorkerPool
-from germinal.utils import utils, config
+from germinal.utils import afm, utils, config
 from germinal.utils.io import Trajectory
 
 
@@ -29,6 +25,8 @@ def _count_csv_rows(path) -> int:
 
 @hydra.main(version_base=None, config_path="configs", config_name="config")
 def main(cfg: DictConfig):
+    afm.configure_afm_pre_jax(cfg)
+    import pyrosetta as pr
     # process hydra configuration
     processed_cfg = config.process_config(cfg)
     # get the individual settings
@@ -59,6 +57,9 @@ def main(cfg: DictConfig):
 
 
 def _run_campaign(io, run_settings, target_settings, initial_filters, final_filters, pyrosetta_pool=None):
+    from colabdesign.af.prep import offload_ablm_to_cpu
+    from germinal.design.design import germinal_design
+    from germinal.filters import filter_utils, protenix, redesign
 
     # Initialize pre-set seeds for experiments if desired
     if run_settings["pregenerate_seeds"]:
@@ -191,6 +192,7 @@ def _run_campaign(io, run_settings, target_settings, initial_filters, final_filt
         # Offload cached AbLM to CPU before external cofolding — frees GPU VRAM without discarding weights
         offload_ablm_to_cpu()
         utils.flush_torch_cache()
+        afm.release_accelerator_pools()
 
         # ====================================================================================
         # First filter check - cofold and check basic structural filters
@@ -265,6 +267,7 @@ def _run_campaign(io, run_settings, target_settings, initial_filters, final_filt
             ):
                 offload_ablm_to_cpu()
                 utils.flush_torch_cache()
+                afm.release_accelerator_pools()
                 t_chains = target_settings["target_chain"]
                 seqs_pdb = utils.get_sequence_from_pdb(run_settings["starting_pdb_complex"])
                 t_seqs = [seqs_pdb[ch] for ch in t_chains.split(",")]

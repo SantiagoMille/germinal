@@ -61,6 +61,10 @@ uv pip install iglm torchvision==0.21.* chai-lab==0.6.1 \
 uv pip install -e .
 ```
 
+> **Note:** `uv pip install -e .` installs [`ariax-formers>=1.1.1`](https://github.com/cytokineking/ariax-formers) by default for automatic AF2-Multimer acceleration (`afm_af2=auto`; first-run CUDA compilation requires `nvcc` 12.4+, `g++`, and `python3-dev`).
+> To opt out at install time, run `GERMINAL_NO_ARIAX_FORMERS=1 uv pip install -e .` (or `--no-deps`); to disable at runtime, pass `afm_af2=false` or set `AFM_DISABLE=1`.
+> `ariax-formers` is distributed under [`LicenseRef-AriaxBio-SAL-1.2`](https://github.com/cytokineking/ariax-formers/blob/main/LICENSE) (see also [`AGENTS.md`](https://github.com/cytokineking/ariax-formers/blob/main/AGENTS.md)).
+
 ---
 
 ## 6. Ensure Dependency Compatibility

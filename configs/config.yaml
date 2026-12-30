@@ -23,6 +23,9 @@ isolate_mpnn_process: false
 batch_protenix_final: true
 async_pyrosetta_final: true
 pyrosetta_pool_workers: 2
+# Optional ariax-formers AF2 acceleration (auto | true | false); LicenseRef-AriaxBio-SAL-1.2 (see README.md).
+afm_af2: "auto"
+afm_backend: "auto"
 
 # paths
 pdb_dir: "pdbs"

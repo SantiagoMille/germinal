@@ -127,6 +127,8 @@ def germinal_design(
             )
             grad_merge_method = "pcgrad"
         print(f"Using gradient merging method: {grad_merge_method}")
+        from germinal.utils.afm import activate_afm_colabdesign
+        afm_state = activate_afm_colabdesign(run_settings)
         germinal_design._af_model = mk_afdesign_model(
             protocol="binder",
             debug=False,
@@ -145,6 +147,10 @@ def germinal_design(
             linear_lr_annealing=linear_lr_annealing,
             min_lr_scale=min_lr_scale,
         )
+        germinal_design._af_model_afm_sig = (afm_state["active"], afm_state["requested_backend"])
+    else:
+        from germinal.utils.afm import validate_afm_model_transition
+        validate_afm_model_transition(run_settings, getattr(germinal_design, "_af_model_afm_sig", (False, "auto")))
     af_model = germinal_design._af_model
 
     # Validate hotspot residue specification
