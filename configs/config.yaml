@@ -19,6 +19,10 @@ run_config: ""
 max_trajectories: 10000
 max_hallucinated_trajectories: 1000
 max_passing_designs: 100
+isolate_mpnn_process: false
+batch_protenix_final: true
+async_pyrosetta_final: true
+pyrosetta_pool_workers: 2
 
 # paths
 pdb_dir: "pdbs"
