@@ -16,6 +16,7 @@ import subprocess
 import os
 import json
 import shutil
+import uuid
 import numpy as np
 import pandas as pd
 
@@ -461,6 +462,35 @@ def extract_protenix_scores(
     return pdb_path, scores, ipsae
 
 
+def _build_protenix_cmd(input_path: str, output_dir: str, run_settings: dict, seeds=None, use_seeds_in_json: bool = False) -> list:
+    # Protenix v1.1.0 defaults --need_atom_confidence to False; request it explicitly so full_data JSON is written.
+    cmd = [
+        "conda", "run", "-n", run_settings.get("protenix_conda_env", "protenix"), "--no-capture-output",
+        "protenix", "pred", "-i", str(input_path), "-o", str(output_dir),
+        "-n", run_settings.get("protenix_model_name", "protenix_base_default_v1.0.0"),
+        "-e", str(run_settings.get("protenix_samples", 5)),
+        "-c", str(run_settings.get("protenix_cycles", 10)),
+        "-p", str(run_settings.get("protenix_steps", 200)),
+        "--use_msa", str(run_settings.get("protenix_use_msa", True)),
+        "--need_atom_confidence", str(run_settings.get("protenix_need_atom_confidence", True)),
+    ]
+    if use_seeds_in_json:
+        cmd.extend(["--use_seeds_in_json", "true"])
+    elif seeds is not None:
+        cmd.extend(["-s", ",".join(str(s) for s in seeds)])
+    return cmd
+
+
+def _invoke_protenix(run_cmds: list) -> None:
+    print(f"Running Protenix: {' '.join(run_cmds)}")
+    popen = subprocess.Popen(run_cmds, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+    _, stderr_data = popen.communicate()
+    if popen.returncode:
+        if stderr_data:
+            print(f"Protenix stderr:\n{stderr_data}")
+        raise subprocess.CalledProcessError(popen.returncode, run_cmds)
+
+
 def _run_protenix(
     input_json: list,
     output_dir: str,
@@ -495,64 +525,8 @@ def _run_protenix(
     with open(input_path, "w") as f:
         json.dump(input_json, f, indent=2)
 
-    # Build Protenix command.
-    # need_atom_confidence defaults to True in Protenix >= v1.0.0, so
-    # full_data files (PAE matrix) are written automatically.
-    conda_env = run_settings.get("protenix_conda_env", "protenix")
-    model_name = run_settings.get(
-        "protenix_model_name", "protenix_base_default_v1.0.0"
-    )
-    seeds_str = ",".join(str(s) for s in seeds)
-
-    # Protenix inference speed settings (configurable via YAML):
-    #   protenix_use_msa:  Whether to run Protenix's built-in MSA search.
-    #       Setting to False saves ~3 min per call (biggest bottleneck).
-    #       Pre-computed MSAs in the JSON (unpairedMsaPath) are still used.
-    #   protenix_samples:  Number of diffusion samples per seed (default 5).
-    #       Reducing to 1 speeds up inference with minimal quality loss.
-    #   protenix_cycles:   Pairformer cycles (default 10).
-    #       Reducing to 3-5 speeds up the forward pass.
-    #   protenix_steps:    Diffusion steps (default 200).
-    #       Reducing to 50-100 speeds up sampling.
-    use_msa = run_settings.get("protenix_use_msa", True)
-    n_samples = run_settings.get("protenix_samples", 5)
-    n_cycles = run_settings.get("protenix_cycles", 10)
-    n_steps = run_settings.get("protenix_steps", 200)
-
-    run_cmds = [
-        "conda", "run", "-n", conda_env, "--no-capture-output",
-        "protenix", "pred",
-        "-i", input_path,
-        "-o", str(output_dir),
-        "-s", seeds_str,
-        "-n", model_name,
-        "-e", str(n_samples),
-        "-c", str(n_cycles),
-        "-p", str(n_steps),
-        "--use_msa", str(use_msa),
-    ]
-
-    print(f"Running Protenix: {' '.join(run_cmds)}")
-
-    popen = subprocess.Popen(
-        run_cmds,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        universal_newlines=True,
-    )
-    _, stderr_data = popen.communicate()
-    return_code = popen.returncode
-
-    if return_code:
-        if stderr_data:
-            print(f"Protenix stderr:\n{stderr_data}")
-        raise subprocess.CalledProcessError(return_code, run_cmds)
-
-    pdb_path, scores, ipsae = extract_protenix_scores(
-        output_dir, design_name, binder_chain_idx, select_mode
-    )
-
-    return pdb_path, scores, ipsae
+    _invoke_protenix(_build_protenix_cmd(input_path, output_dir, run_settings, seeds=seeds))
+    return extract_protenix_scores(output_dir, design_name, binder_chain_idx, select_mode)
 
 
 def run_protenix(
@@ -632,3 +606,55 @@ def run_protenix(
         run_settings=run_settings,
         select_mode=select_mode,
     )
+
+
+def run_protenix_batch(
+    jobs: List[dict],
+    output_dir: str,
+    run_settings: dict,
+    msa_mode: str = "none",
+    select_mode: str = "best",
+) -> dict:
+    """Run multiple Protenix jobs under one resident runner while preserving per-job modelSeeds."""
+    if not jobs:
+        return {}
+    os.makedirs(output_dir, exist_ok=True)
+    batch_dir = os.path.join(output_dir, "protenix_inputs", f"batch_{uuid.uuid4().hex[:8]}")
+    os.makedirs(batch_dir, exist_ok=True)
+    meta = {}
+    try:
+        for idx, job in enumerate(jobs):
+            design_name = job["design_name"]
+            if design_name in meta:
+                raise ValueError(f"Duplicate design_name in Protenix batch: {design_name!r}")
+            t_chains = job["target_chains"].split(",") if isinstance(job["target_chains"], str) else list(job["target_chains"])
+            t_seq = [job["target_seq"]] if isinstance(job["target_seq"], str) else list(job["target_seq"])
+            b_chain = job.get("binder_chain", "B")
+            raw_seeds = job.get("seeds", job.get("seed"))
+            seeds = [int(raw_seeds)] if isinstance(raw_seeds, (int, np.integer)) else [int(s) for s in raw_seeds]
+            msa_paths = (
+                _get_or_generate_msas(t_seq, t_chains, job["binder_seq"], b_chain, output_dir, msa_mode, run_settings, design_name=design_name)
+                if msa_mode in ("local", "colabfold", "target")
+                else {}
+            )
+            payload = create_protenix_input(job["binder_seq"], t_seq, b_chain, t_chains, design_name, msa_paths)
+            payload[0]["modelSeeds"] = seeds
+            with open(os.path.join(batch_dir, f"{idx:04d}_{design_name}.json"), "w") as f:
+                json.dump(payload, f, indent=2)
+            meta[design_name] = len(t_chains)
+
+        _invoke_protenix(_build_protenix_cmd(batch_dir, output_dir, run_settings, use_seeds_in_json=True))
+    finally:
+        shutil.rmtree(batch_dir, ignore_errors=True)
+
+    results, errors = {}, []
+    for design_name, binder_chain_idx in meta.items():
+        try:
+            results[design_name] = extract_protenix_scores(output_dir, design_name, binder_chain_idx, select_mode)
+        except Exception as exc:
+            print(f"[PROTENIX WARNING] Extraction failed for {design_name}: {exc}", flush=True)
+            results[design_name] = None
+            errors.append(f"{design_name}: {exc}")
+    if all(v is None for v in results.values()):
+        raise RuntimeError(f"All {len(results)} Protenix batch jobs failed: {'; '.join(errors)}")
+    return results

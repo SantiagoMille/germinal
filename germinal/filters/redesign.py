@@ -8,14 +8,58 @@ Attribution:
 """
 
 import os
+import random
 import tempfile
 import multiprocessing as mp
 import pickle
-from typing import Dict, List, Any, Tuple
+from typing import Dict, List, Any, Optional, Tuple
+import numpy as np
 from germinal.utils.utils import hotspot_residues, clear_memory, get_sequence_from_pdb
 from colabdesign.mpnn import mk_mpnn_model
 
-mp.set_start_method("spawn", force=True)
+_MPNN_CACHE: Dict[Tuple[Any, ...], Any] = {}
+
+
+def _resolve_pdb_chains(trajectory_pdb: str, target_chain: str, binder_chain: str, chains_in_pdb=None) -> Tuple[str, str]:
+    raw_t = [c.strip() for c in str(target_chain).split(",") if c.strip()]
+    binder = str(binder_chain).strip()
+    present = list(chains_in_pdb) if chains_in_pdb is not None else list(get_sequence_from_pdb(trajectory_pdb).keys())
+    pset = set(present)
+    if not (raw_t and all(c in pset for c in raw_t) and binder in pset and binder not in raw_t) and len(present) == 2:
+        rb = "B" if pset == {"A", "B"} else (binder if binder in pset and binder not in raw_t else present[-1])
+        return ",".join(c for c in present if c != rb), rb
+    dedup = [c for c in dict.fromkeys(raw_t) if c != binder]
+    if not dedup:
+        raise ValueError(f"No target chains remain after excluding binder {binder!r} from {target_chain!r}")
+    return ",".join(dedup), binder
+
+
+def _mpnn_seed(run_settings: Dict[str, Any], seed: Optional[int] = None) -> int:
+    if seed is not None: return int(seed)
+    return int(run_settings["mpnn_seed"]) if run_settings.get("mpnn_seed") is not None else int(np.random.randint(0, 2**31 - 1))
+
+
+def _sample_mpnn(model, trajectory_pdb: str, iface_res: str, run_settings: Dict[str, Any], target_chain: str, binder_chain: str, seed: int) -> Dict[str, Any]:
+    target_chain, binder_chain = _resolve_pdb_chains(trajectory_pdb, target_chain, binder_chain)
+    t_tokens = [c.strip() for c in target_chain.split(",") if c.strip()]
+    fixed = ",".join(t_tokens + ([str(iface_res)] if iface_res else [])) if run_settings.get("mpnn_fix_interface", False) else ",".join(t_tokens)
+    model.set_seed(seed)
+    model.prep_inputs(pdb_filename=trajectory_pdb, chain=f"{target_chain},{binder_chain}", fix_pos=fixed, rm_aa=run_settings["omit_AAs"])
+    return model.sample(temperature=run_settings["sampling_temp"], num=1, batch=run_settings["num_seqs"])
+
+
+def abmpnn_design_inprocess(trajectory_pdb: str, trajectory_interface_residues: str, run_settings: Dict[str, Any], target_chain: str = "A", binder_chain: str = "B", seed: Optional[int] = None) -> Dict[str, Any]:
+    seed_val = _mpnn_seed(run_settings, seed)
+    np_state, py_state = np.random.get_state(), random.getstate()
+    try:
+        key = (run_settings["model_path"], run_settings["mpnn_weights"], float(run_settings["backbone_noise"]))
+        model = _MPNN_CACHE.get(key)
+        if model is None:
+            model = _MPNN_CACHE[key] = mk_mpnn_model(backbone_noise=run_settings["backbone_noise"], model_name=run_settings["model_path"], weights=run_settings["mpnn_weights"])
+        return _sample_mpnn(model, trajectory_pdb, trajectory_interface_residues, run_settings, target_chain, binder_chain, seed_val)
+    finally:
+        np.random.set_state(np_state)
+        random.setstate(py_state)
 
 
 def abmpnn_design(
@@ -24,50 +68,20 @@ def abmpnn_design(
     run_settings: Dict[str, Any],
     target_chain: str = "A",
     binder_chain: str = "B",
+    seed: Optional[int] = None,
 ) -> Dict[str, Any]:
-    """
-    Generate redesigned sequences using AbMPNN for a given PDB structure.
-
-    Args:
-        trajectory_pdb: Path to the input PDB file.
-        target_chain: Target chain identifier (e.g., 'A').
-        binder_chain: Binder chain identifier (e.g., 'B').
-        trajectory_interface_residues: Comma-separated string of interface residue indices.
-        run_settings: Dictionary of settings.
-
-    Returns:
-        Dictionary containing redesigned sequence and associated scores.
-    """
+    """Generate redesigned sequences using a fresh AbMPNN instance."""
     abmpnn_model = mk_mpnn_model(
         backbone_noise=run_settings["backbone_noise"],
         model_name=run_settings["model_path"],
         weights=run_settings["mpnn_weights"],
     )
-
-    # Determine which residues to fix during redesign
-    design_chains = f"{target_chain},{binder_chain}"
-    if run_settings.get("mpnn_fix_interface", False):
-        fixed_positions = ",".join(target_chain.split(",") + [str(trajectory_interface_residues)]).rstrip(",")
-    else:
-        fixed_positions = target_chain
-
-    # Prepare AbMPNN model inputs
-    abmpnn_model.prep_inputs(
-        pdb_filename=trajectory_pdb,
-        chain=design_chains,
-        fix_pos=fixed_positions,
-        rm_aa=run_settings["omit_AAs"],
+    abmpnn_sequences = _sample_mpnn(
+        abmpnn_model, trajectory_pdb, trajectory_interface_residues,
+        run_settings, target_chain, binder_chain, _mpnn_seed(run_settings, seed),
     )
-
-    # Sample redesigned sequences
-    abmpnn_sequences = abmpnn_model.sample(
-        temperature=run_settings["sampling_temp"], num=1, batch=run_settings["num_seqs"]
-    )
-
-    # Clean up memory
     del abmpnn_model
     clear_memory()
-
     return abmpnn_sequences
 
 
@@ -78,6 +92,7 @@ def abmpnn_worker(
     trajectory_interface_residues: str,
     run_settings: Dict[str, Any],
     output_path: str,
+    seed: Optional[int] = None,
 ) -> None:
     """
     Worker function for AbMPNN sequence generation in multiprocessing.
@@ -102,6 +117,7 @@ def abmpnn_worker(
             run_settings,
             target_chain = target_chain,
             binder_chain = binder_chain,
+            seed = seed,
         )
         with open(output_path, "wb") as f:
             pickle.dump(result, f)
@@ -145,8 +161,7 @@ def get_abmpnn_sequences(
             - seqid: Sequence identity to original
     """
     chains_pdb = get_sequence_from_pdb(trajectory_pdb_af)
-    if len(chains_pdb) < 3:  # Using PDB from AFM which has only 2 chains
-        binder_chain = "B"
+    target_chain, binder_chain = _resolve_pdb_chains(trajectory_pdb_af, target_chain, binder_chain, list(chains_pdb.keys()))
     length = len(chains_pdb[binder_chain])
     # Always fix framework (non-CDR) positions
     residues_to_fix = [
@@ -173,64 +188,31 @@ def get_abmpnn_sequences(
 
     residues_to_fix = ",".join(residues_to_fix)
 
-    # Run MPNN in a separate process to avoid memory issues
-    with tempfile.NamedTemporaryFile(delete=False) as tf:
-        output_path = tf.name
-
-    proc = mp.Process(
-        target=abmpnn_worker,
-        args=(
-            trajectory_pdb_af,
-            target_chain,
-            binder_chain,
-            residues_to_fix,
-            run_settings,
-            output_path,
-        ),
-    )
-    proc.start()
-    proc.join()
-
-    # If the child crashed, surface its traceback loudly and raise so the
-    # caller stops the trajectory. Silently returning [] previously hid
-    # AbMPNN bugs as "no sequences generated".
-    if proc.exitcode != 0:
-        err_path = f"{output_path}.err"
-        traceback_text = ""
-        if os.path.exists(err_path):
-            try:
-                with open(err_path) as fh:
-                    traceback_text = fh.read()
-                os.unlink(err_path)
-            except Exception:
-                pass
-        if os.path.exists(output_path):
-            os.unlink(output_path)
-        msg = (
-            f"\n{'=' * 78}\n"
-            f"[ABMPNN ERROR] worker process exited non-zero "
-            f"(exitcode={proc.exitcode}) for trajectory_pdb={trajectory_pdb_af}\n"
-            f"{'=' * 78}\n"
-            f"{traceback_text or '(no traceback captured — child may have died via signal)'}"
-            f"{'=' * 78}\n"
+    seed_val = _mpnn_seed(run_settings)
+    if not run_settings.get("isolate_mpnn_process", False):
+        abmpnn_trajectories = abmpnn_design_inprocess(
+            trajectory_pdb_af, residues_to_fix, run_settings,
+            target_chain=target_chain, binder_chain=binder_chain, seed=seed_val,
         )
-        print(msg, flush=True)
-        raise RuntimeError(
-            f"abmpnn_worker failed (exitcode={proc.exitcode}); see traceback above."
+    else:
+        with tempfile.NamedTemporaryFile(delete=False) as tf:
+            output_path = tf.name
+        proc = mp.get_context("spawn").Process(
+            target=abmpnn_worker,
+            args=(trajectory_pdb_af, target_chain, binder_chain, residues_to_fix, run_settings, output_path, seed_val),
         )
-
-    # Read result from file
-    try:
-        with open(output_path, "rb") as f:
-            abmpnn_trajectories = pickle.load(f)
-        os.unlink(output_path)
-    except Exception as e:
-        if os.path.exists(output_path):
-            os.unlink(output_path)
-        raise RuntimeError(
-            f"abmpnn_worker exited 0 but produced unreadable pickle at "
-            f"{output_path}: {e}"
-        )
+        proc.start(); proc.join()
+        if proc.exitcode != 0:
+            err_path = f"{output_path}.err"
+            tb = open(err_path).read() if os.path.exists(err_path) else ""
+            for p in (err_path, output_path):
+                if os.path.exists(p): os.unlink(p)
+            raise RuntimeError(f"abmpnn_worker failed (exitcode={proc.exitcode}):\n{tb}")
+        try:
+            with open(output_path, "rb") as f:
+                abmpnn_trajectories = pickle.load(f)
+        finally:
+            if os.path.exists(output_path): os.unlink(output_path)
 
     # Process and deduplicate MPNN sequences
     if not abmpnn_trajectories or "seq" not in abmpnn_trajectories:
@@ -266,6 +248,8 @@ def run_abmpnn_redesign_pipeline(
     trajectory_pdb_af: str,
     run_settings: Dict[str, Any],
     atom_distance_cutoff: float = 3.0,
+    target_chain: str = "A",
+    binder_chain: str = "B",
 ) -> Tuple[List[Dict[str, Any]], bool]:
     """
     Complete AbMPNN redesign pipeline for a trajectory.
@@ -291,6 +275,8 @@ def run_abmpnn_redesign_pipeline(
             run_settings=run_settings,
             cdr_positions=run_settings["cdr_positions"],
             atom_distance_cutoff=atom_distance_cutoff,
+            target_chain=target_chain,
+            binder_chain=binder_chain,
         )
 
         success = len(abmpnn_sequences) > 0
