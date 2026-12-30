@@ -23,7 +23,7 @@ class CustomAbLang(nn.Module):
         seed: Optional[int] = 0) -> None:
         """Configure temperature and device; set scFv split attributes externally."""
         super().__init__()
-        self.device = device or torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+        self.device = torch.device(device) if device is not None else torch.device('cuda' if torch.cuda.is_available() else 'cpu')
         self.tau = ablm_temp
         self.ablm_method: str = ablm_method
         self.is_scfv: bool = is_scfv
@@ -265,7 +265,37 @@ class CustomAbLang(nn.Module):
         mean_nll = total_loss_val / L
         return x_grad.detach(), -mean_nll
 
-    def compute_pll(self, sequence: str) -> float:
+    def to_device(self, device) -> "CustomAbLang":
+        target = torch.device(device)
+        if self.device == target and self._aa_to_vocab_matrix.device == target:
+            return self
+        self._aa_to_vocab_matrix = self._aa_to_vocab_matrix.to(target)
+        if self._model is not None:
+            for obj in (self._model, getattr(self._model, "AbLang", None), getattr(self._model, "AbRep", None)):
+                if obj is not None and hasattr(obj, "to"):
+                    obj.to(target)
+            if hasattr(self._model, "device"):
+                self._model.device = target
+        self.device = target
+        return self
+
+    def _batched_pll(self, token_ids: torch.Tensor, aa_positions: torch.Tensor, chunk_size: int) -> float:
+        mask_id, n = ablang_vocab['*'], aa_positions.shape[0]
+        if n == 0:
+            return 0.0
+        nlls = []
+        with torch.no_grad():
+            for start in range(0, n, chunk_size):
+                pos = aa_positions[start:start + chunk_size]
+                k = pos.shape[0]
+                tok = token_ids.expand(k, -1).clone()
+                idx = torch.arange(k, device=self.device)
+                tok[idx, pos] = mask_id
+                logits = self._model.AbLang(tok)[idx, pos, :]
+                nlls.extend(F.cross_entropy(logits, token_ids[0, pos], reduction='none').cpu().tolist())
+        return -float(np.mean(nlls))
+
+    def compute_pll(self, sequence: str, chunk_size: int = 32) -> float:
         """
         Compute MLM pseudolikelihood by masking each residue position once.
 
@@ -285,7 +315,8 @@ class CustomAbLang(nn.Module):
                 seq_str = sequence[:self.vh_len] + '|' + sequence[-self.vl_len:]
             else:
                 seq_str = sequence[:self.vl_len] + '|' + sequence[-self.vh_len:]
-            pll = self._model.pseudo_log_likelihood([seq_str])[0]
+            with torch.no_grad():
+                pll = self._model.pseudo_log_likelihood([seq_str])[0]
             return float(pll)
 
         # AbLang1 (VHH): pseudo_log_likelihood is broken (tokenizer API mismatch).
@@ -297,20 +328,20 @@ class CustomAbLang(nn.Module):
             torch.tensor([ablang_vocab['<']], device=self.device),
             residue_ids,
             torch.tensor([ablang_vocab['>']], device=self.device),
-        ])  # [L+2]
+        ]).unsqueeze(0)  # [1, L+2]
+        return self._batched_pll(token_ids, torch.arange(1, len(residue_ids) + 1, device=self.device), chunk_size)
 
-        per_pos_nll = []
+    def get_ablm_ll(self, seq, method: str = 'pll', pll_chunk_size: int = None) -> float:
+        method = self.ablm_method if method is None else method
+        if method == 'mlm':
+            raise ValueError("method='mlm' is unsupported; use 'pll' or 'unmasked'.")
         with torch.no_grad():
-            for i in range(1, len(residue_ids) + 1):  # skip BOS(0) and EOS(-1)
-                masked = token_ids.clone()
-                masked[i] = MASK_ID
-                out = self._model.AbLang(masked.unsqueeze(0))  # [1, L+2, vocab]
-                nll_i = F.cross_entropy(
-                    out[0, i, :].unsqueeze(0), token_ids[i].unsqueeze(0)
-                ).item()
-                per_pos_nll.append(nll_i)
-
-        return -float(np.mean(per_pos_nll))
+            x = torch.as_tensor(seq["logits"][0] if isinstance(seq, dict) else seq, device=self.device, dtype=torch.float32)
+            _, tok, _, aa_pos, _ = self._build_inputs(x)
+            if method == 'pll':
+                return self._batched_pll(tok, aa_pos, pll_chunk_size or (8 if self.is_scfv else 32))
+            logits = self._model.AbLang(tok)
+            return -F.cross_entropy(logits[0][aa_pos], tok[0][aa_pos], reduction='mean').item()
 
     def get_ablm_grad(self, seq, method: str = 'pll', pll_chunk_size: int = None) -> Tuple[np.ndarray, float]:
         """Compute AbLang gradient for the hallucination loop.
