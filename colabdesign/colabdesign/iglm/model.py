@@ -46,7 +46,7 @@ class CustomIgLM(nn.Module, IgLM):
             self.tokenizer = transformers.BertTokenizerFast(vocab_file=IGLM_VOCAB_FILE, do_lower_case=False)
 
         if device is not None:
-            self.device = device
+            self.device = torch.device(device)
         self.model.to(self.device)
 
         for param in self.model.parameters():
@@ -141,6 +141,23 @@ class CustomIgLM(nn.Module, IgLM):
         # compute full gradient w.r.t. seq_logits
         full_grad = torch.autograd.grad(ce_loss, seq_logits)[0]
         return full_grad.detach(), ll
+
+    def to_device(self, device) -> "CustomIgLM":
+        target = torch.device(device)
+        if torch.device(self.device) == target and self.amino_acid_ids.device == target:
+            return self
+        self.model.to(target)
+        self.amino_acid_ids = self.amino_acid_ids.to(target)
+        self.device = target
+        return self
+
+    def get_ablm_ll(self, seq, method=None) -> float:
+        with torch.no_grad():
+            x = torch.as_tensor(seq["logits"][0] if isinstance(seq, dict) else seq, device=self.device, dtype=torch.float32)
+            if self.is_scfv:
+                x_h, x_l = (x[:self.vh_len], x[-self.vl_len:]) if self.vh_first else (x[-self.vh_len:], x[:self.vl_len])
+                return float(self.forward(x_h, chain='[HEAVY]')[1] + self.forward(x_l, chain='[LIGHT]')[1])
+            return float(self.forward(x, chain=self.chain_token)[1])
 
     def get_ablm_grad(self, seq, method=None) -> np.ndarray:
         # If seq is provided as a dict with logits, extract the tensor.

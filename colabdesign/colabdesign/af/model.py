@@ -40,7 +40,8 @@ class mk_af_model(design_model, _af_inputs, _af_loss, _af_prep, _af_design, _af_
                   "clear_prev": True, "use_dgram":False,
                   "shuffle_first":True, "use_remat":True,
                   "alphabet_size":20,
-                  "use_initial_guess":False, "use_initial_atom_pos":False}
+                  "use_initial_guess":False, "use_initial_atom_pos":False,
+                  "use_lean_recycles":True}
 
     if self.protocol == "binder": self._args["use_templates"] = True
 
@@ -144,8 +145,7 @@ class mk_af_model(design_model, _af_inputs, _af_loss, _af_prep, _af_design, _af_
                             recycle_mode=a["recycle_mode"],
                             use_multimer=a["use_multimer"])
 
-    # setup function to get gradients
-    def _model(params, model_params, inputs, key):
+    def _prepare_and_run(params, model_params, inputs, key):
       inputs["params"] = params # = {seq: N, L, 20}
       opt = inputs["opt"]
 
@@ -166,6 +166,7 @@ class mk_af_model(design_model, _af_inputs, _af_loss, _af_prep, _af_design, _af_
         update_seq(seq["pseudo"], inputs, seq_pssm=pssm, mlm=mlm)
       else:
         update_seq(seq["pseudo"], inputs, seq_pssm=pssm)
+        mlm = None
       
       # update amino acid sidechain identity
       update_aatype(seq["pseudo"][0].argmax(-1), inputs) 
@@ -197,6 +198,14 @@ class mk_af_model(design_model, _af_inputs, _af_loss, _af_prep, _af_design, _af_
       # OUTPUTS
       #######################################################################
       outputs = runner.apply(model_params, key(), inputs)
+      return outputs, aux, seq, opt, key, mlm
+
+    def _prev_model(params, model_params, inputs, key):
+      return {"prev": _prepare_and_run(params, model_params, inputs, key)[0]["prev"]}
+
+    # setup function to get gradients
+    def _model(params, model_params, inputs, key):
+      outputs, aux, seq, opt, key, mlm = _prepare_and_run(params, model_params, inputs, key)
 
       # add aux outputs
       aux.update({"atom_positions": outputs["structure_module"]["final_atom_positions"],
@@ -246,4 +255,4 @@ class mk_af_model(design_model, _af_inputs, _af_loss, _af_prep, _af_design, _af_
       return loss, aux
     
     return {"grad_fn":jax.jit(jax.value_and_grad(_model, has_aux=True, argnums=0)),
-            "fn":jax.jit(_model), "runner":runner}
+            "fn":jax.jit(_model), "prev_fn":jax.jit(_prev_model), "runner":runner}

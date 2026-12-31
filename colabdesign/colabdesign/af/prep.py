@@ -19,16 +19,50 @@ from colabdesign.ablang.model import CustomAbLang
 resname_to_idx = residue_constants.resname_to_idx
 idx_to_resname = dict((v,k) for k,v in resname_to_idx.items())
 
+_ABLM_CACHE = {}
+
+def get_cached_ablm(kind, **kwargs):
+  import torch
+  dev = kwargs.pop("device", None)
+  target = torch.device(dev) if dev is not None else torch.device("cuda" if torch.cuda.is_available() else "cpu")
+  key = (kind, bool(kwargs.get("is_scfv", False)), bool(kwargs.get("vh_first", True)),
+         kwargs.get("vh_len"), kwargs.get("vl_len"), float(kwargs.get("ablm_temp", 1.0)),
+         kwargs.get("iglm_species", "[HUMAN]") if kind == "iglm" else kwargs.get("ablm_method", "pll"))
+  model = _ABLM_CACHE.get(key)
+  if model is None:
+    if len(_ABLM_CACHE) >= 4:
+      offload_ablm_to_cpu(_ABLM_CACHE.pop(next(iter(_ABLM_CACHE))))
+    model = (CustomIgLM if kind == "iglm" else CustomAbLang)(**kwargs, device=target)
+    _ABLM_CACHE[key] = model
+    return model
+  if hasattr(model, "to_device"): model.to_device(target)
+  if (seed := kwargs.get("seed")) is not None:
+    if kind == "iglm": model.seed = seed
+    torch.manual_seed(seed)
+  return model
+
+def offload_ablm_to_cpu(model=None):
+  for m in (list(_ABLM_CACHE.values()) if model is None else [model]):
+    if hasattr(m, "to_device"): m.to_device("cpu")
+
+def clear_ablm_cache():
+  _ABLM_CACHE.clear()
+
 class _af_prep:
+
+  def _rebuild_model(self):
+    self._cfg.model.global_config.subbatch_size = None
+    self._model = self._get_model(self._cfg)
+    if sum(self._lengths) > 384:
+      self._cfg.model.global_config.subbatch_size = 4
+      _sub = self._get_model(self._cfg)
+      self._model["fn"] = _sub["fn"]
+      if "prev_fn" in _sub: self._model["prev_fn"] = _sub["prev_fn"]
 
   def _prep_model(self, **kwargs):
     '''prep model'''
     if not hasattr(self,"_model") or self._cfg != self._model["runner"].config:
-      self._cfg.model.global_config.subbatch_size = None
-      self._model = self._get_model(self._cfg)
-      if sum(self._lengths) > 384:
-        self._cfg.model.global_config.subbatch_size = 4
-        self._model["fn"] = self._get_model(self._cfg)["fn"]
+      self._rebuild_model()
 
     self._opt = copy_dict(self.opt)  
     self.restart(**kwargs)
@@ -40,12 +74,14 @@ class _af_prep:
   
   def prep_iglm(self, lens, **kwargs):
     # set temp if temp is in kwargs
-    iglm_specific_kwargs = ["ablm_temp", "vh_first", "vh_len", "vl_len", "seed", "iglm_species"]
+    iglm_specific_kwargs = ["ablm_temp", "vh_first", "vh_len", "vl_len", "seed", "iglm_species", "ablm_device"]
     iglm_kwargs = {k:kwargs.pop(k) for k in iglm_specific_kwargs if k in kwargs}
+    if (dev := iglm_kwargs.pop("ablm_device", None)) is not None:
+        iglm_kwargs["device"] = dev
 
     iglm_kwargs["is_scfv"] = len(lens['cdrs']) > 3
 
-    self.ablm_model = CustomIgLM(**iglm_kwargs)
+    self.ablm_model = get_cached_ablm("iglm", **iglm_kwargs)
     if self.ablm_model.is_scfv:
         assert all(x is not None for x in [self.ablm_model.vl_len, self.ablm_model.vh_len]), "For scFv, vh_len and vl_len must be provided"
   
@@ -53,15 +89,12 @@ class _af_prep:
   def prep_ablang(self, lens, **kwargs):
     ablang_specific_kwargs = ["ablm_temp", "ablm_method", "vh_first", "vh_len", "vl_len", "seed", "ablm_device"]
     ablang_kwargs = {k:kwargs.pop(k) for k in ablang_specific_kwargs if k in kwargs}
-    if ablang_kwargs.get("ablm_device") is not None:
-        import torch
-        ablang_kwargs["device"] = torch.device(ablang_kwargs.pop("ablm_device"))
-    else:
-        ablang_kwargs.pop("ablm_device", None)
+    if (dev := ablang_kwargs.pop("ablm_device", None)) is not None:
+        ablang_kwargs["device"] = dev
 
     ablang_kwargs["is_scfv"] = len(lens['cdrs']) > 3
 
-    self.ablm_model = CustomAbLang(**ablang_kwargs)
+    self.ablm_model = get_cached_ablm("ablang", **ablang_kwargs)
     if self.ablm_model.is_scfv:
         assert all(x is not None for x in [self.ablm_model.vl_len, self.ablm_model.vh_len]), "For scFv, vh_len and vl_len must be provided"
 

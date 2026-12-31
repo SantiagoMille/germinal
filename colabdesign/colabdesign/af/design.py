@@ -310,10 +310,15 @@ class _af_design:
       if mode == "first":   mask[0] = 1
 
       # gather gradients across recycles 
+      use_lean = a.get("use_lean_recycles", True) and "prev_fn" in self._model and not self._callbacks["model"]["post"]
       grad = []
-      for m in mask:        
+      for idx, m in enumerate(mask):
         if m == 0:
-          aux = self._single(model_params, backprop=False)
+          if use_lean and idx < cycles - 1:
+            self._inputs["opt"] = self.opt
+            aux = self._model["prev_fn"](self._params, model_params, self._inputs, self.key())
+          else:
+            aux = self._single(model_params, backprop=False)
         else:
           aux = self._single(model_params, backprop)
           grad.append(jax.tree_map(lambda x:x*m, aux["grad"]))
@@ -700,7 +705,9 @@ class _af_design:
                                logits=seq_logits + bias)
         aux = self.predict(seq=mut_seq, return_aux=True, model_nums=model_nums, verbose=False, **kwargs)
         np_seq_repr = np.eye(20)[mut_seq[0]].astype(np.float32)
-        _, aux["lm_ll"] = self.ablm_model.get_ablm_grad(np_seq_repr, method='pll')
+        aux["lm_ll"] = (self.ablm_model.get_ablm_ll(np_seq_repr, method='pll')
+                        if hasattr(self.ablm_model, "get_ablm_ll")
+                        else self.ablm_model.get_ablm_grad(np_seq_repr, method='pll')[1])
         buff.append({"aux":aux, "seq":np.array(mut_seq)})
 
       # accept best
@@ -708,8 +715,7 @@ class _af_design:
 
       best = buff[np.argmin(losses)]
       self.aux, seq = best["aux"], jnp.array(best["seq"])
-      _, ll = self.ablm_model.get_ablm_grad(np.eye(20)[best["seq"][0]].astype(np.float32), method='pll')
-      self.aux["log"]["lm_ll"] = ll
+      self.aux["log"]["lm_ll"] = best["aux"]["lm_ll"]
 
       self.set_seq(seq=seq, bias=bias)
       self._save_results(save_best=save_best, verbose=verbose, design_mode='hard', save_filters=save_filters)

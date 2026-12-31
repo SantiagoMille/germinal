@@ -82,6 +82,12 @@ def main() -> int:
             "See README for details."
         )
 
+    try:
+        import ariax_formers  # type: ignore
+        print_status("OK", f"ariax-formers available ({getattr(ariax_formers, '__version__', 'installed')})")
+    except Exception:
+        print_status("INFO", "ariax-formers not installed (using stock JAX/XLA)")
+
     print_status("OK", "All checks passed")
     return 0
 

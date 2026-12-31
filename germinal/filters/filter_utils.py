@@ -4,6 +4,7 @@ This module contains functions for running filters and computing metrics for a s
 """
 
 import os
+import zlib
 from tempfile import gettempdir
 from typing import Any, Dict, Optional, Tuple, Sequence, Set, Union, List
 import numpy as np
@@ -18,144 +19,105 @@ from germinal.filters import af3, chai, protenix, pDockQ, pyrosetta_utils
 from germinal.utils.io import IO, Trajectory
 
 
-def run_filters(
-    trajectory: Trajectory,
-    run_settings: dict,
-    target_settings: dict,
-    filter_set: dict,
-    io: IO,
-    trajectory_sequence: str,
-    trajectory_pdb_af: str,
-    target_len: int,
-    multi_relax: bool = False,
-    select_mode: str = "best",
-    af3_seed_size: int = 5,
-) -> Tuple[dict, dict, bool, str]:
-    """Run filters and compute metrics for a single design trajectory.
-
-    The pipeline:
-    1) Predict complex structure using AF3 or Chai on the final sequence
-    2) Relax the predicted structure
-    3) Compute clashes, secondary structure content, and interface metrics
-    4) Compute additional confidence metrics (pDockQ, pDockQ2, LIS/LIA)
-    5) Compute hydrophobic patch and hotspot proximity metrics
-    6) Aggregate all metrics and evaluate against the provided filter set
-
-    Args:
-        trajectory: Trajectory metadata for the current design.
-        run_settings: Configuration for the run (model choice, CDRs, etc.).
-        target_settings: Target/binder chains, hotspots, target length.
-        filter_set: Mapping of metric name to threshold spec with an operator.
-        io: IO/layout helper providing directory structure.
-        trajectory_sequence: Final amino acid sequence of the binder.
-        trajectory_pdb_af: Path to the multimer PDB file used for alignment.
-
-    Returns:
-        Tuple containing:
-            - filter_metrics: Dict of aggregated metrics for the trajectory
-            - filter_results: Dict mapping '<metric>_filter' to pass/fail booleans
-            - accepted: True if all filters in the set passed, else False
-            - external_relaxed_pdb: Path to the relaxed complex PDB file
-    """
-    # ========================== Run Chai-1 or AF3 with final sequence ==========================
+def _prepare_filter_context(
+    trajectory: Trajectory, run_settings: dict, target_settings: dict, filter_set: dict, io: IO,
+    trajectory_sequence: str, trajectory_pdb_af: str, target_len: int,
+    multi_relax: bool = False, select_mode: str = "best", af3_seed_size: int = 5,
+    precomputed_prediction: Optional[Tuple[str, dict, Optional[dict]]] = None,
+    use_worker_seed: bool = False,
+) -> Tuple[dict, dict]:
     structures_directory = io.layout.trajectories / "structures"
-    target_chain = target_settings["target_chain"]
-    binder_chain = target_settings["binder_chain"]
-    target_sequence = []
-    sequences_from_pdb = utils.get_sequence_from_pdb(run_settings["starting_pdb_complex"])
-
-    for ch in target_chain.split(","):    
-        target_sequence.append(sequences_from_pdb[
-            ch
-        ])
-    # H-CDR3 positions (1-indexed). For VL-first scFv the third CDR slot is L3;
-    # H3 sits in the second set of CDRs. For nb and VH-first scFv the flat
-    # `cdr_lengths[:-1]` suffix lands on H3.
+    target_chain, binder_chain = target_settings["target_chain"], target_settings["binder_chain"]
     if run_settings["type"].lower() == "nb":
         h3_positions = run_settings["cdr_positions"][sum(run_settings["cdr_lengths"][:-1]) :]
     elif run_settings["type"].lower() == "scfv":
-        if run_settings.get("vh_first", True):
-            h3_positions = run_settings["cdr_positions"][
-                sum(run_settings["cdr_lengths"][:2]) : sum(run_settings["cdr_lengths"][:3])
-            ]
-        else:
-            h3_positions = run_settings["cdr_positions"][sum(run_settings["cdr_lengths"][:-1]) :]
-    else:
-        raise ValueError(
-            f"Type {run_settings['type']} not supported, select either nb or scfv"
+        h3_positions = (
+            run_settings["cdr_positions"][sum(run_settings["cdr_lengths"][:2]) : sum(run_settings["cdr_lengths"][:3])]
+            if run_settings.get("vh_first", True)
+            else run_settings["cdr_positions"][sum(run_settings["cdr_lengths"][:-1]) :]
         )
+    else:
+        raise ValueError(f"Type {run_settings['type']} not supported, select either nb or scfv")
     cdr3 = np.array(h3_positions) + 1
 
-    external_pdb, external_metrics, ipsae = run_structure_prediction(
-        trajectory_sequence=trajectory_sequence,
-        target_sequence=target_sequence,
-        target_chain=target_chain,
-        binder_chain=binder_chain,
-        structures_directory=structures_directory,
-        design_name=trajectory.design_name,
-        run_settings=run_settings,
-        hotspot_residue = target_settings.get("hotspot_residue", None),
-        target_len=target_len,
-        select_mode=select_mode,
-        af3_seed_size=af3_seed_size,
-        h3_positions=h3_positions,
-    )
-
-    # ========================== FastRelax ==========================
-    if multi_relax:
-        relaxed_paths = pyrosetta_utils.pr_relax_parallel(
-            external_pdb,
-            str(structures_directory),
-            trajectory.design_name,
-            run_settings["dalphaball_path"],
-            n_relax=run_settings.get("n_relax", 5),
-        )
-        (best_interface_scores, best_interface_AA, best_interface_residues,
-         best_relaxed_pdb) = pyrosetta_utils.score_interface_ensemble(
-            relaxed_paths, binder_chain, target_chain,
-            score_mode=run_settings.get("relax_score_mode", "average"),
-        )
-        external_relaxed_pdb = best_relaxed_pdb
-
-        clash_threshold = run_settings["clash_threshold"]
-        num_clashes_trajectory = utils.calculate_clash_score(
-            external_pdb, threshold=clash_threshold, only_ca=True
-        )
-        num_clashes_relaxed = utils.calculate_clash_score(
-            external_relaxed_pdb, threshold=clash_threshold, only_ca=True
-        )
-
-        interface_metrics = {
-            "interface_scores": best_interface_scores,
-            "interface_AA": best_interface_AA,
-            "interface_residues": best_interface_residues,
-        }
+    if precomputed_prediction is not None:
+        external_pdb, external_metrics, ipsae = precomputed_prediction
     else:
-        external_relaxed_pdb = os.path.join(
-            structures_directory, trajectory.design_name + "_relaxed.pdb"
-        )
-        pyrosetta_utils.pr_relax(external_pdb, external_relaxed_pdb)
-
-        # ========================== Calculate Clashes ==========================
-        clash_threshold = run_settings["clash_threshold"]
-        num_clashes_trajectory = utils.calculate_clash_score(
-            external_pdb, threshold=clash_threshold, only_ca=True
-        )
-        num_clashes_relaxed = utils.calculate_clash_score(
-            external_relaxed_pdb, threshold=clash_threshold, only_ca=True
+        seqs_pdb = utils.get_sequence_from_pdb(run_settings["starting_pdb_complex"])
+        external_pdb, external_metrics, ipsae = run_structure_prediction(
+            trajectory_sequence=trajectory_sequence,
+            target_sequence=[seqs_pdb[ch] for ch in target_chain.split(",")],
+            target_chain=target_chain, binder_chain=binder_chain,
+            structures_directory=structures_directory, design_name=trajectory.design_name,
+            run_settings=run_settings, hotspot_residue=target_settings.get("hotspot_residue", None),
+            target_len=target_len, select_mode=select_mode, af3_seed_size=af3_seed_size,
+            h3_positions=h3_positions,
         )
 
-        # ========================== Calculate Interface Metrics ==========================
-        interface_metric_names = ["interface_scores", "interface_AA", "interface_residues"]
-        interface_metrics = {
-            k: v
-            for k, v in zip(
-                interface_metric_names,
-                pyrosetta_utils.score_interface(
-                    external_relaxed_pdb, binder_chain, target_chain=target_chain
-                ),
-            )
-        }
+    hotspots = target_settings.get("target_hotspots", "")
+    hotspots_by_chain = (
+        {ch: [int(r) + 1 for r in utils.idx_from_ranges(hotspots, ch, offset=0)] for ch in target_chain.split(",")}
+        if len(hotspots) > 0 else {}
+    )
+    n_relax = int(run_settings.get("n_relax", 5))
+    job = {
+        "external_pdb": external_pdb,
+        "relaxed_pdb_path": os.path.join(structures_directory, trajectory.design_name + "_relaxed.pdb"),
+        "output_dir": str(structures_directory), "design_name": trajectory.design_name,
+        "binder_chain": binder_chain, "target_chain": target_chain,
+        "multi_relax": bool(multi_relax), "n_relax": n_relax,
+        "relax_score_mode": run_settings.get("relax_score_mode", "average"),
+        "seeds": np.random.randint(0, 999999, size=n_relax).tolist() if multi_relax else None,
+        "seed": (zlib.crc32(trajectory.design_name.encode()) & 0x7FFFFFFF) if (use_worker_seed and not multi_relax) else None,
+        "target_hotspots_by_chain": hotspots_by_chain,
+        "hotspot_distance_threshold": run_settings["hotspot_distance_threshold"],
+        "residue_contact_distance": run_settings["residue_contact_distance"],
+        "sap_limit_sasa": run_settings["sap_limit_sasa"],
+        "sap_patch_radius": run_settings["sap_patch_radius"],
+        "sap_avg_sasa_patch_thr": run_settings["sap_avg_sasa_patch_thr"],
+        "cdr_positions": list(run_settings["cdr_positions"]), "trajectory_pdb_af": trajectory_pdb_af,
+    }
+    ctx = {
+        "external_pdb": external_pdb, "external_metrics": external_metrics, "ipsae": ipsae,
+        "trajectory_sequence": trajectory_sequence, "run_settings": run_settings,
+        "target_settings": target_settings, "filter_set": filter_set,
+        "h3_positions": h3_positions, "cdr3": cdr3, "binder_chain": binder_chain, "target_chain": target_chain,
+    }
+    return job, ctx
+
+
+def submit_filters_async(pyrosetta_pool, *args, **kwargs):
+    job, ctx = _prepare_filter_context(*args, use_worker_seed=True, **kwargs)
+    return pyrosetta_pool.submit_relax_and_score(job), ctx
+
+
+def run_filters(
+    trajectory: Trajectory, run_settings: dict, target_settings: dict, filter_set: dict, io: IO,
+    trajectory_sequence: str, trajectory_pdb_af: str, target_len: int,
+    multi_relax: bool = False, select_mode: str = "best", af3_seed_size: int = 5,
+    precomputed_prediction: Optional[Tuple[str, dict, Optional[dict]]] = None,
+) -> Tuple[dict, dict, bool, str, str]:
+    job, ctx = _prepare_filter_context(
+        trajectory, run_settings, target_settings, filter_set, io, trajectory_sequence, trajectory_pdb_af,
+        target_len, multi_relax=multi_relax, select_mode=select_mode, af3_seed_size=af3_seed_size,
+        precomputed_prediction=precomputed_prediction,
+    )
+    return finalize_filters(pyrosetta_utils.relax_and_score_bundle(job), ctx)
+
+
+def finalize_filters(bundle: dict, ctx: dict) -> Tuple[dict, dict, bool, str, str]:
+    external_pdb, external_metrics, ipsae = ctx["external_pdb"], ctx["external_metrics"], ctx["ipsae"]
+    trajectory_sequence, run_settings, filter_set = ctx["trajectory_sequence"], ctx["run_settings"], ctx["filter_set"]
+    h3_positions, cdr3, binder_chain, target_chain = ctx["h3_positions"], ctx["cdr3"], ctx["binder_chain"], ctx["target_chain"]
+    external_relaxed_pdb = bundle["relaxed_pdb_path"]
+    clash_threshold = run_settings["clash_threshold"]
+    num_clashes_trajectory = utils.calculate_clash_score(external_pdb, threshold=clash_threshold, only_ca=True)
+    num_clashes_relaxed = utils.calculate_clash_score(external_relaxed_pdb, threshold=clash_threshold, only_ca=True)
+    interface_metrics = {
+        "interface_scores": bundle["interface_scores"],
+        "interface_AA": bundle["interface_AA"],
+        "interface_residues": bundle["interface_residues"],
+    }
 
     # ========================== Secondary structure content ==========================
     ss_content = utils.calc_ss_percentage(
@@ -172,20 +134,23 @@ def run_filters(
 
     # ========================== Calculate Binding Interface (CDR 3) near hotspot filter ==========================
     one_indexed_cdr_positions = np.array(run_settings["cdr_positions"]) + 1
-
-    binder_near_hotspot, cdr3_hotspot_contacts, cdr_hotspot_contacts = (
-        compute_hotspot_proximity(
-            external_relaxed_pdb=external_relaxed_pdb,
-            target_settings=target_settings,
-            binder_chain=binder_chain,
-            target_chain=target_chain,
-            one_indexed_cdr_positions=one_indexed_cdr_positions,
-            cdr3=cdr3,
-            distance_threshold=run_settings["hotspot_distance_threshold"],
-            contact_distance=run_settings["residue_contact_distance"],
-            min_hotspot_contacts=run_settings["min_cdr_hotspot_contacts"],
-        )
-    )
+    binder_near_hotspot, cdr3_hotspot_contacts, cdr_hotspot_contacts = True, 0, 0
+    if bundle["hotspot_data"]:
+        near_flags = []
+        for ch in target_chain.split(","):
+            hd = bundle["hotspot_data"].get(ch, {})
+            contacts_per_chain = np.array(list(hd.get("contacts", {}).keys()))
+            try:
+                near_ch, cdr3_ch, cdr_ch = is_binder_near_hotspot(
+                    contacts_per_chain[:, 0], hd.get("hotspot_region", []), contacts_per_chain[:, 1],
+                    one_indexed_cdr_positions, cdr3, min_hotspot_contacts=run_settings["min_cdr_hotspot_contacts"],
+                )
+            except Exception:
+                near_ch, cdr3_ch, cdr_ch = False, 0, 0
+            near_flags.append(near_ch)
+            cdr3_hotspot_contacts += cdr3_ch
+            cdr_hotspot_contacts += cdr_ch
+        binder_near_hotspot = all(near_flags)
 
     # ========================== Calculate Interface CDR % ==========================
     percent_interface_is_cdr = utils.interface_cdrs(
@@ -245,30 +210,10 @@ def run_filters(
         "ipsae":ipsae
     }
 
-    # ========================== Calculate Hydrophobic Patch Filter ==========================
-    sap_score, cdr_sap, _, hydrophobic_patches_binder = pyrosetta_utils.get_sap_score(
-        external_relaxed_pdb,
-        binder_chain=binder_chain,
-        only_binder=True,
-        limit_sasa=run_settings["sap_limit_sasa"],
-        patch_radius=run_settings["sap_patch_radius"],
-        avg_sasa_patch_thr=run_settings["sap_avg_sasa_patch_thr"],
-        cdrs=run_settings["cdr_positions"],
-    )
-
+    sap_score, cdr_sap = bundle["sap_score"], bundle["cdr_sap"]
+    hydrophobic_patches_binder = bundle["hydrophobic_patches_binder"]
     hydrophobic_patches_struct = []
-
-    # ========================== Calculate RMSD of Binder between Multimer and External Predictor ==========================
-    try:
-        pyrosetta_utils.align_pdbs(
-            external_pdb, trajectory_pdb_af, target_chain, target_chain
-        )
-        binder_rmsd = pyrosetta_utils.unaligned_rmsd(
-            external_pdb, trajectory_pdb_af, binder_chain, binder_chain
-        )
-
-    except Exception:
-        binder_rmsd = 100
+    binder_rmsd = bundle["binder_rmsd"]
 
     # ========================== Get Log-likelihood from AbLM ==========================
     # Default to "iglm" if config omits the key (e.g. older configs like
@@ -282,6 +227,8 @@ def run_filters(
             vh_first=run_settings["vh_first"],
             vh_len=run_settings["vh_len"],
             vl_len=run_settings["vl_len"],
+            ablm_temp=run_settings.get("ablm_temp", 0.6),
+            device=run_settings.get("ablm_device"),
         )
     elif ablm_model_name == "ablang":
         lm_ll = get_ablang_ll(
@@ -289,6 +236,9 @@ def run_filters(
             vh_first=run_settings["vh_first"],
             vh_len=run_settings["vh_len"],
             vl_len=run_settings["vl_len"],
+            ablm_temp=run_settings.get("ablm_temp", 0.6),
+            ablm_method=run_settings.get("ablm_method", "pll"),
+            device=run_settings.get("ablm_device"),
         )
     else:
         # Sentinel value chosen to be far outside the realistic lm_ll range
@@ -797,6 +747,8 @@ def get_iglm_ll(
     vh_first=True,
     vh_len=0,
     vl_len=0,
+    ablm_temp=0.6,
+    device=None,
 ):
     """
     Calculate antibody sequence log-likelihood using IgLM language model.
@@ -818,8 +770,12 @@ def get_iglm_ll(
         float: Log-likelihood score (higher = more natural)
     """
 
-    # Initialize the model
-    model = IgLM()
+    from colabdesign.af.prep import get_cached_ablm
+    model = get_cached_ablm(
+        "iglm", is_scfv=bool(vl_len and vh_len), vh_first=vh_first,
+        vh_len=vh_len or None, vl_len=vl_len or None, ablm_temp=ablm_temp,
+        iglm_species=species_token, device=device,
+    )
 
     # Compute the log likelihood, depending on nanobody or scfv
     if vl_len and vh_len:
@@ -850,6 +806,8 @@ def get_ablang_ll(
     vh_len=None,
     vl_len=None,
     ablm_temp=0.6,
+    ablm_method="pll",
+    device=None,
 ):
     """
     Calculate antibody sequence pseudo-log-likelihood using AbLang (MLM scoring).
@@ -867,11 +825,9 @@ def get_ablang_ll(
     Returns:
         float: Pseudo-log-likelihood score (higher = more natural)
     """
-    is_scfv = bool(vh_len and vl_len)
-    model = CustomAbLang(
-        is_scfv=is_scfv,
-        vh_first=vh_first,
-        vh_len=vh_len,
-        vl_len=vl_len,
+    from colabdesign.af.prep import get_cached_ablm
+    model = get_cached_ablm(
+        "ablang", is_scfv=bool(vh_len and vl_len), vh_first=vh_first,
+        vh_len=vh_len, vl_len=vl_len, ablm_temp=ablm_temp, ablm_method=ablm_method, device=device,
     )
     return model.compute_pll(sequence)

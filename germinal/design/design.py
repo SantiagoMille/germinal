@@ -127,6 +127,8 @@ def germinal_design(
             )
             grad_merge_method = "pcgrad"
         print(f"Using gradient merging method: {grad_merge_method}")
+        from germinal.utils.afm import activate_afm_colabdesign
+        afm_state = activate_afm_colabdesign(run_settings)
         germinal_design._af_model = mk_afdesign_model(
             protocol="binder",
             debug=False,
@@ -145,6 +147,10 @@ def germinal_design(
             linear_lr_annealing=linear_lr_annealing,
             min_lr_scale=min_lr_scale,
         )
+        germinal_design._af_model_afm_sig = (afm_state["active"], afm_state["requested_backend"])
+    else:
+        from germinal.utils.afm import validate_afm_model_transition
+        validate_afm_model_transition(run_settings, getattr(germinal_design, "_af_model_afm_sig", (False, "auto")))
     af_model = germinal_design._af_model
 
     # Validate hotspot residue specification
@@ -156,6 +162,8 @@ def germinal_design(
         seq_entropy_threshold = None
         print("Sequence entropy threshold set to 0, disabling filter")
 
+    prev_model = getattr(af_model, "_model", None)
+    prev_ablm = getattr(af_model, "ablm_model", None)
     af_model.prep_inputs(
         pdb_filename=starting_pdb,
         target_chain=chain,
@@ -191,6 +199,9 @@ def germinal_design(
             "cdrs": cdr_lengths,
         },
     )
+    if prev_ablm is not None and prev_ablm is not getattr(af_model, "ablm_model", None):
+        from colabdesign.af.prep import offload_ablm_to_cpu
+        offload_ablm_to_cpu(prev_ablm)
     
     # Configure loss function weights based on specified settings
     af_model.opt["weights"].update(
@@ -224,6 +235,15 @@ def germinal_design(
         }
     )
 
+    # Replace only Germinal-owned loss callbacks (preserve any external caller callbacks)
+    owned_cbs = getattr(af_model, "_germinal_loss_cbs", ())
+    if owned_cbs:
+        owned_ids = {id(cb) for cb in owned_cbs}
+        af_model._callbacks["model"]["loss"] = [
+            cb for cb in af_model._callbacks["model"]["loss"] if id(cb) not in owned_ids
+        ]
+    cb_start = len(af_model._callbacks["model"]["loss"])
+
     # Configure additional loss functions based on run settings
     if run_settings.get("use_rg_loss", True):
         # Apply radius of gyration loss to control protein compactness
@@ -250,6 +270,23 @@ def germinal_design(
             add_beta_sheet_loss(af_model, cdr_lengths, beta_strand_weight)
         else:
             add_beta_strand_loss(af_model, beta_strand_weight)
+
+    af_model._germinal_loss_cbs = tuple(af_model._callbacks["model"]["loss"][cb_start:])
+    _ps = lambda p: tuple(int(x) for x in np.asarray(p).ravel()) if isinstance(p, (list, tuple, np.ndarray)) else p
+    has_pos = pos is not None and pos != ""
+    loss_sig = (
+        _ps(pos), _ps(af_model.opt.get("pos")),
+        tuple(int(x) for x in cdr_lengths) if cdr_lengths is not None else None,
+        getattr(af_model, "_target_len", None), getattr(af_model, "_binder_len", None),
+        bool(run_settings.get("use_rg_loss", True)), bool(run_settings.get("use_i_ptm_loss", False)),
+        bool(run_settings.get("use_termini_distance_loss", False)),
+        bool(has_pos and run_settings.get("use_helix_loss", True)),
+        bool(has_pos and run_settings.get("use_beta_loss", True)),
+        run_settings.get("beta_loss_type", "strand"),
+    )
+    if getattr(af_model, "_germinal_loss_sig", None) not in (None, loss_sig) and prev_model is not None and getattr(af_model, "_model", None) is prev_model:
+        af_model._rebuild_model()
+    af_model._germinal_loss_sig = loss_sig
 
     # Calculate the number of mutations for greedy optimization based on protein length
     greedy_tries = math.ceil(length * run_settings.get("search_mutation_rate", 0.05))

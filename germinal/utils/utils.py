@@ -44,12 +44,11 @@ Dependencies:
 
 """
 
+import sys
 import time
 import gc
 from typing import Optional
 from collections import defaultdict
-import jax
-import torch
 import numpy as np
 from numpy.random import default_rng
 from scipy.spatial import cKDTree
@@ -118,6 +117,7 @@ def get_torch_device() -> str:
     Returns:
         str: 'cuda' if CUDA is available, 'cpu' otherwise
     """
+    import torch
     if torch.cuda.is_available():
         return "cuda"
     else:
@@ -147,6 +147,12 @@ def clean_pdb(pdb_file):
         f_out.writelines(relevant_lines)
 
 
+def flush_torch_cache() -> None:
+    torch = sys.modules.get("torch")
+    if torch is not None and torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
 def clear_memory(clear_jax: bool = True):
     """Clear GPU and system memory caches for optimal performance.
     
@@ -157,14 +163,14 @@ def clear_memory(clear_jax: bool = True):
     gc.collect()
 
     try:
-        torch.cuda.empty_cache()
+        flush_torch_cache()
     except Exception:
         print("Warning: Torch cache not cleared because it is not available")
         pass
 
     try:
-        if clear_jax:
-            jax.clear_caches()
+        if clear_jax and "jax" in sys.modules:
+            sys.modules["jax"].clear_caches()
     except Exception:
         print("Warning: JAX cache not cleared because it is not available")
         pass
@@ -187,6 +193,7 @@ def get_jax_device():
     """
 
     try:
+        import jax
         devices = jax.devices()
         gpu_devices = [d for d in devices if d.platform == "gpu"]
         if gpu_devices:

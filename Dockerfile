@@ -30,6 +30,7 @@ ARG TORCHVISION_VERSION=0.21.0
 ARG TORCHAUDIO_VERSION=2.6.0
 ARG CUDA_SUFFIX=cu124                    # use 'cpu' for CPU-only builds
 ARG JAX_CUDA=true                        # 'false' for CPU-only JAX
+ARG INSTALL_ARIAX_FORMERS=true           # 'false' to opt out of ariax-formers AF2 acceleration
 ARG TORCH_INDEX_URL=https://download.pytorch.org/whl/${CUDA_SUFFIX}
 
 # install pip packages
@@ -72,7 +73,7 @@ RUN set -euxo pipefail; \
   true
 
 COPY . /workspace
-RUN uv pip install --system -e .
+RUN if [ "${INSTALL_ARIAX_FORMERS}" != "true" ] || [ "${JAX_CUDA}" != "true" ]; then export GERMINAL_NO_ARIAX_FORMERS=1; fi && uv pip install --system -e .
 
 # download multimer parameters
 RUN set -euxo pipefail; \

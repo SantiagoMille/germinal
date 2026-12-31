@@ -628,6 +628,19 @@ antibody sequence design using deep learning. (2023).](https://www.biorxiv.org/c
 - [@shindo687](https://github.com/shindo687) - for helping ensure proper hyperlinks to supporting papers in the README
 - [@azam-huss](https://github.com/azam-huss) - for helping consolidate the config arguments
 
+## Optional Acceleration (`ariax-formers`)
+
+Germinal installs [`ariax-formers`](https://github.com/cytokineking/ariax-formers) by default via `setup.py` to accelerate AF2-Multimer (`F+B`) structural hallucination on CUDA GPUs (`afm_af2=auto` activates automatically when installed and stays a silent no-op otherwise).
+
+```bash
+GERMINAL_NO_ARIAX_FORMERS=1 uv pip install -e .   # opt out at install time
+python run_germinal.py afm_af2=true                # require acceleration (fail loud if unavailable)
+python run_germinal.py afm_af2=false               # disable at runtime
+AFM_DISABLE=1 python run_germinal.py               # kill switch (overrides afm_af2=true)
+```
+
+Primary validated target is NVIDIA CUDA (`afm_backend=auto|cuda`; first-run CUDA compilation from source wheels requires `nvcc` 12.4+, `g++`, and `python3-dev`); `tpu` and `metal` backends are experimental AF2-only hooks. Germinal itself remains Apache-2.0, while `ariax-formers` is an external package under [`LicenseRef-AriaxBio-SAL-1.2`](https://github.com/cytokineking/ariax-formers/blob/main/LICENSE) with commercial execution-service and AI-agent terms in [`AGENTS.md`](https://github.com/cytokineking/ariax-formers/blob/main/AGENTS.md).
+
 ## License
 
 This repository is licensed under the [Apache License 2.0](LICENSE).

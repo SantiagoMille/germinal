@@ -11,6 +11,7 @@ Pacesa, M., Nickel, L., Schellhaas, C. et al. One-shot design of functional prot
 """
 
 import os
+import uuid
 import multiprocessing
 import pyrosetta as pr
 from pyrosetta.rosetta.core.kinematics import MoveMap
@@ -100,13 +101,13 @@ def calculate_loop_sc(pose, binder_chain="B", target_chain="A"):
 
 
 # Rosetta interface scores
-def score_interface(pdb_file, binder_chain="B", target_chain="A"):
-    # load pose
-    pose = pr.pose_from_pdb(pdb_file)
+def score_interface(pdb_file, binder_chain="B", target_chain="A", *, pose=None, compute_loop_sc=False):
+    pose = pr.pose_from_pdb(pdb_file) if pose is None else pose.clone()
 
     # analyze interface statistics
     iam = InterfaceAnalyzerMover()
-    iam.set_interface("A_B")
+    t_chains = "".join(c.strip() for c in (target_chain.split(",") if isinstance(target_chain, str) else target_chain) if c.strip())
+    iam.set_interface(f"{t_chains}_{binder_chain}")
     scorefxn = pr.get_fa_scorefxn()
     iam.set_scorefunction(scorefxn)
     iam.set_compute_packstat(True)
@@ -151,8 +152,8 @@ def score_interface(pdb_file, binder_chain="B", target_chain="A"):
     # retrieve statistics
     interfacescore = iam.get_all_data()
     interface_sc = interfacescore.sc_value  # shape complementarity
-    interface_loop_sc, interface_loop_sc_area = calculate_loop_sc(
-        pose, binder_chain, target_chain
+    interface_loop_sc, interface_loop_sc_area = (
+        calculate_loop_sc(pose, binder_chain, target_chain) if compute_loop_sc else (None, None)
     )
     interface_interface_hbonds = (
         interfacescore.interface_hbonds
@@ -257,15 +258,10 @@ def score_interface(pdb_file, binder_chain="B", target_chain="A"):
     return interface_scores, interface_AA, interface_residues_pdb_ids_str
 
 
-# align pdbs to have same orientation
-def align_pdbs(reference_pdb, align_pdb, reference_chain_id, align_chain_id):
-    # initiate poses
-    reference_pose = pr.pose_from_pdb(reference_pdb)
-    align_pose = pr.pose_from_pdb(align_pdb)
-
+def _superimpose_poses(reference_pose, align_pose, reference_chain_id, align_chain_id):
     # Take the first token if "A,B" is passed
-    reference_chain_id = reference_chain_id.split(",")[0]
-    align_chain_id     = align_chain_id.split(",")[0]
+    reference_chain_id = reference_chain_id.split(",")[0].strip()
+    align_chain_id     = align_chain_id.split(",")[0].strip()
 
     # Chain numbers in these poses
     reference_chain = pr.rosetta.core.pose.get_chain_id_from_chain(reference_chain_id, reference_pose)
@@ -314,9 +310,11 @@ def align_pdbs(reference_pdb, align_pdb, reference_chain_id, align_chain_id):
     )
     # ----------------------------------------------------------------------
 
-    # Save aligned PDB
-    align_pose.dump_pdb(align_pdb)
-    clean_pdb(align_pdb)
+
+def align_pdbs(reference_pdb, align_pdb, reference_chain_id, align_chain_id):
+    reference_pose, align_pose = pr.pose_from_pdb(reference_pdb), pr.pose_from_pdb(align_pdb)
+    _superimpose_poses(reference_pose, align_pose, reference_chain_id, align_chain_id)
+    _atomic_dump_and_clean_pdb(align_pose, align_pdb)
 
 
 def get_sap_score(
@@ -328,18 +326,18 @@ def get_sap_score(
     limit_sasa=1,
     avg_sasa_patch_thr=0.75,
     cdrs=None,
+    pose=None,
 ):
-    pose_ = pr.pose_from_pdb(
-        pdb
-    )  # Assuming 'pdb' is defined and contains your PDB file path
+    pose_ = pr.pose_from_pdb(pdb) if pose is None else pose
 
     selector = TrueResidueSelector()
     if binder_chain is not None and only_binder:
-        idxs = {"A": 1, "B": 2, "C": 3, "D": 4}
-        pose = Pose()
-        pose = pose_.split_by_chain(idxs[binder_chain])
+        pose = {
+            pose_.pdb_info().chain(pose_.conformation().chain_begin(i)): p
+            for i, p in zip(range(1, pose_.num_chains() + 1), pose_.split_by_chain())
+        }[binder_chain]
     else:
-        pose = pose_
+        pose = pose_ if pose is None else pose_.clone()
         if binder_chain is not None:
             selector = ChainSelector(binder_chain)
 
@@ -439,20 +437,16 @@ def get_nearby_residues(pose, target_residue_number, distance=8.0):
     neighbor_selector.set_focus_selector(target_selector)
     neighbor_selector.set_distance(distance)
 
-    # Apply selector to get nearby residues
+    selected = neighbor_selector.apply(pose)
     nearby_residues = []
     for i in range(1, pose.total_residue() + 1):
-        if neighbor_selector.apply(pose)[i]:
+        if selected[i]:
             nearby_residues.append((i, pose.residue(i).name3()))
 
     return nearby_residues
 
 
-# calculate the rmsd without alignment
-def unaligned_rmsd(reference_pdb, align_pdb, reference_chain_id, align_chain_id):
-    reference_pose = pr.pose_from_pdb(reference_pdb)
-    align_pose = pr.pose_from_pdb(align_pdb)
-
+def _binder_rmsd_from_poses(reference_pose, align_pose, reference_chain_id, align_chain_id):
     # Define chain selectors for the reference and align chains
     reference_chain_selector = ChainSelector(reference_chain_id)
     align_chain_selector = ChainSelector(align_chain_id)
@@ -486,6 +480,30 @@ def unaligned_rmsd(reference_pdb, align_pdb, reference_chain_id, align_chain_id)
     rmsd = rmsd_metric.calculate(align_chain_pose)
 
     return round(rmsd, 2)
+
+
+def unaligned_rmsd(reference_pdb, align_pdb, reference_chain_id, align_chain_id):
+    return _binder_rmsd_from_poses(pr.pose_from_pdb(reference_pdb), pr.pose_from_pdb(align_pdb), reference_chain_id, align_chain_id)
+
+
+def aligned_binder_rmsd(reference_pdb, mobile_pdb, target_chain_id, binder_chain_id, *, reference_pose=None, mobile_pose=None):
+    ref_pose = pr.pose_from_pdb(reference_pdb) if reference_pose is None else reference_pose.clone()
+    mob_pose = pr.pose_from_pdb(mobile_pdb) if mobile_pose is None else mobile_pose.clone()
+    _superimpose_poses(ref_pose, mob_pose, target_chain_id, target_chain_id)
+    return _binder_rmsd_from_poses(ref_pose, mob_pose, binder_chain_id, binder_chain_id)
+
+
+def _atomic_dump_and_clean_pdb(pose, pdb_path: str) -> None:
+    os.makedirs(os.path.dirname(os.path.abspath(pdb_path)), exist_ok=True)
+    tmp = f"{pdb_path}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}"
+    try:
+        pose.dump_pdb(tmp)
+        clean_pdb(tmp)
+        os.replace(tmp, pdb_path)
+    except Exception:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        raise
 
 
 def _relax_worker(pdb_file, relaxed_pdb_path, seed, dalphaball_path):
@@ -534,8 +552,7 @@ def _relax_worker(pdb_file, relaxed_pdb_path, seed, dalphaball_path):
                 for atom_id in range(1, pose.residue(resid).natoms() + 1):
                     pose.pdb_info().bfactor(resid, atom_id, bfactor)
 
-        pose.dump_pdb(relaxed_pdb_path)
-        clean_pdb(relaxed_pdb_path)
+        _atomic_dump_and_clean_pdb(pose, relaxed_pdb_path)
     except Exception:
         err_path = f"{relaxed_pdb_path}.err"
         try:
@@ -631,7 +648,7 @@ def score_interface_ensemble(
     Returns:
         tuple: (interface_scores, best_interface_AA, best_interface_residues, best_relaxed_pdb_path)
     """
-    all_scores, all_aa, all_residues = [], [], []
+    all_scores, all_aa, all_residues, valid_paths = [], [], [], []
 
     for pdb_path in relaxed_pdb_paths:
         try:
@@ -639,16 +656,17 @@ def score_interface_ensemble(
             all_scores.append(scores)
             all_aa.append(aa)
             all_residues.append(residues)
+            valid_paths.append(pdb_path)
         except Exception as e:
             print(f"Warning: score_interface failed for {pdb_path}: {e}")
 
     if not all_scores:
         raise RuntimeError("All score_interface calls failed in ensemble scoring")
 
-    best_idx = np.argmin([s["binder_score"] for s in all_scores])
+    best_idx = int(np.argmin([s["binder_score"] for s in all_scores]))
     best_interface_AA = all_aa[best_idx]
     best_interface_residues = all_residues[best_idx]
-    best_relaxed_pdb_path = relaxed_pdb_paths[best_idx]
+    best_relaxed_pdb_path = valid_paths[best_idx]
 
     if score_mode == "best":
         return all_scores[best_idx], best_interface_AA, best_interface_residues, best_relaxed_pdb_path
@@ -656,7 +674,7 @@ def score_interface_ensemble(
     result_scores = {}
     for key in all_scores[0]:
         values = [s[key] for s in all_scores if s.get(key) is not None]
-        if values and isinstance(values[0], (int, float)):
+        if values and isinstance(values[0], (int, float)) and not isinstance(values[0], bool):
             result_scores[key] = np.mean(values)
         else:
             result_scores[key] = all_scores[0][key]
@@ -665,7 +683,7 @@ def score_interface_ensemble(
 
 
 # Relax designed structure
-def pr_relax(pdb_file, relaxed_pdb_path):
+def pr_relax(pdb_file, relaxed_pdb_path, *, return_pose=False):
     if not os.path.exists(relaxed_pdb_path):
         # Generate pose
         pose = pr.pose_from_pdb(pdb_file)
@@ -704,9 +722,9 @@ def pr_relax(pdb_file, relaxed_pdb_path):
                 for atom_id in range(1, pose.residue(resid).natoms() + 1):
                     pose.pdb_info().bfactor(resid, atom_id, bfactor)
 
-        # output relaxed and aligned PDB
-        pose.dump_pdb(relaxed_pdb_path)
-        clean_pdb(relaxed_pdb_path)
+        _atomic_dump_and_clean_pdb(pose, relaxed_pdb_path)
+    # Reload one clean Pose from disk: PyRosetta 2026 can corrupt C++ heap in split_by_chain() on a post-FastRelax Pose.
+    return pr.pose_from_pdb(relaxed_pdb_path) if return_pose else None
 
 
 def get_chain_length(pose, chain_id="A"):
@@ -778,7 +796,7 @@ def get_key_atoms(residue_name):
     )
 
 
-def get_residue_contacts(pdb_path, chain1="A", chain2="B", cutoff_distance=4.0):
+def get_residue_contacts(pdb_path, chain1="A", chain2="B", cutoff_distance=4.0, *, pose=None):
     """
     Identify all residue pairs that are in contact across the interface
 
@@ -792,7 +810,8 @@ def get_residue_contacts(pdb_path, chain1="A", chain2="B", cutoff_distance=4.0):
     """
     contacts = defaultdict(list)
 
-    pose = pose_from_pdb(pdb_path)
+    # Clone caller Pose before pose.get_hbonds() to avoid PyRosetta 2026 C++ double-free on later split_by_chain().
+    pose = pose_from_pdb(pdb_path) if pose is None else pose.clone()
     target_len = pose.total_residue() - get_chain_length(pose, chain2)
 
     # Get residues from each chain
@@ -917,6 +936,8 @@ def find_nearby_residues_from_pdb(
     target_residues: list[int],
     distance_threshold: float = 6.0,
     chain: str = "A",
+    *,
+    pose=None,
 ) -> list[int]:
     """
     Find residues near target residue(s) within a specified distance threshold
@@ -942,11 +963,11 @@ def find_nearby_residues_from_pdb(
     - Distance from the target residue
     """
 
-    # Load the pose
-    try:
-        pose = pose_from_pdb(pdb_path)
-    except Exception as e:
-        raise ValueError(f"Error loading PDB file {pdb_path}: {e}")
+    if pose is None:
+        try:
+            pose = pose_from_pdb(pdb_path)
+        except Exception as e:
+            raise ValueError(f"Error loading PDB file {pdb_path}: {e}")
 
     # Normalize input to a list
     if isinstance(target_residues, int):
@@ -1017,3 +1038,62 @@ def find_nearby_residues_from_pdb(
                 nearby_residues.append(res_num - chain_start + 1)
 
     return np.array(nearby_residues)
+
+
+def relax_and_score_bundle(job: dict) -> dict:
+    """Shared relax + interface/hotspot/SAP/RMSD scoring on one clean reloaded Pose."""
+    ext_pdb, b_chain, t_chain = job["external_pdb"], job.get("binder_chain", "B"), job.get("target_chain", "A")
+    loop_sc, multi = bool(job.get("compute_loop_sc", False)), bool(job.get("multi_relax", False))
+    if multi:
+        out_dir = job.get("output_dir") or os.path.dirname(os.path.abspath(job["relaxed_pdb_path"]))
+        seeds = [int(s) for s in (job.get("seeds") or np.random.randint(0, 999999, size=int(job.get("n_relax", 5))))]
+        tasks = [(os.path.join(out_dir, f"{job['design_name']}_relaxed_{i}.pdb"), s) for i, s in enumerate(seeds)]
+    else:
+        tasks = [(job["relaxed_pdb_path"], job.get("seed"))]
+
+    scores_list, relaxed_paths, best = [], [], None
+    for path_i, seed_i in tasks:
+        try:
+            if seed_i is not None:
+                pr.rosetta.numeric.random.rg().set_seed("mt19937", int(seed_i))
+            pose_i = pr_relax(ext_pdb, path_i, return_pose=True)
+            sc_i, aa_i, res_i = score_interface(path_i, b_chain, target_chain=t_chain, pose=pose_i, compute_loop_sc=loop_sc)
+            sc_i = {str(k): (v.item() if hasattr(v, "item") else v) for k, v in sc_i.items()}
+            scores_list.append(sc_i)
+            relaxed_paths.append(path_i)
+            if best is None or float(sc_i["binder_score"]) < best[0]:
+                best = (float(sc_i["binder_score"]), path_i, pose_i, sc_i, aa_i, res_i)
+        except Exception as e:
+            if not multi:
+                raise
+            print(f"Warning: multi_relax failed for {path_i}: {e}")
+    if best is None:
+        raise RuntimeError("All multi_relax + score_interface runs failed")
+    _, relaxed_pdb, pose, best_sc, aa, res = best
+    iface_scores = best_sc if (not multi or job.get("relax_score_mode", "average") == "best") else {
+        k: (float(np.mean(vs)) if (vs := [s[k] for s in scores_list if s.get(k) is not None]) and isinstance(vs[0], (int, float)) and not isinstance(vs[0], bool) else scores_list[0][k])
+        for k in scores_list[0]
+    }
+    hotspot_data = {}
+    for ch, ch_hotspots in (job.get("target_hotspots_by_chain") or {}).items():
+        nearby = [int(r) for r in find_nearby_residues_from_pdb(relaxed_pdb, ch_hotspots, distance_threshold=float(job.get("hotspot_distance_threshold", 5.3)), chain=ch, pose=pose)] if ch_hotspots else []
+        contacts = get_residue_contacts(relaxed_pdb, ch, b_chain, float(job.get("residue_contact_distance", 6.0)), pose=pose)
+        hotspot_data[ch] = {"hotspot_region": nearby, "contacts": {(int(k[0]), int(k[1])): {"distance": float(v["distance"]), "types": list(v["types"])} for k, v in contacts.items()}}
+    sap_score, cdr_sap, _, patches = get_sap_score(
+        relaxed_pdb, binder_chain=b_chain, only_binder=True, limit_sasa=job.get("sap_limit_sasa", 1),
+        patch_radius=job.get("sap_patch_radius", 8), avg_sasa_patch_thr=job.get("sap_avg_sasa_patch_thr", 0.75),
+        cdrs=job.get("cdr_positions"), pose=pose,
+    )
+    binder_rmsd = 100.0
+    if job.get("trajectory_pdb_af"):
+        try:
+            binder_rmsd = float(aligned_binder_rmsd(ext_pdb, job["trajectory_pdb_af"], t_chain, b_chain))
+        except Exception:
+            binder_rmsd = 100.0
+    return {
+        "relaxed_pdb_path": relaxed_pdb, "relaxed_paths": relaxed_paths, "interface_scores": iface_scores,
+        "interface_AA": {str(k): int(v) for k, v in aa.items()}, "interface_residues": str(res),
+        "hotspot_data": hotspot_data, "sap_score": float(sap_score), "cdr_sap": float(cdr_sap),
+        "hydrophobic_patches_binder": [(float(s), [(int(i), str(a)) for i, a in p]) for s, p in patches],
+        "binder_rmsd": binder_rmsd,
+    }
